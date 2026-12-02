@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import deque
@@ -10,6 +11,65 @@ try:
 except Exception:  # pragma: no cover
     structlog = None
     import logging
+
+
+def _short_repr(value: Any) -> str:
+    try:
+        text = repr(value)
+    except Exception:  # e.g. an int too long to print
+        text = f"<{type(value).__name__}>"
+    return text if len(text) <= 40 else text[:37] + "..."
+
+
+def _as_float(value: Any) -> float:
+    """``float(value)``, or NaN when it can't be read as a number."""
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+
+
+def _validate_usd(value: Any, *, name: str, unit: str) -> Optional[float]:
+    if value is None:
+        return None
+    # bool is an int subclass: True would otherwise read as 1.
+    amount = math.nan if isinstance(value, bool) else _as_float(value)
+    if not math.isfinite(amount) or amount < 0:
+        of_unit = f" of {unit}" if unit else ""
+        raise ValueError(
+            f"{name} must be a finite, non-negative number{of_unit}, got {_short_repr(value)}"
+        )
+    return amount
+
+
+def validate_limit_usd(value: Optional[float], *, name: str = "max_cost_usd") -> Optional[float]:
+    """Return a spending limit (or stream cutoff) as a float, or None for no limit.
+
+    NaN, infinity, negative numbers and values too large for a float are refused:
+    every comparison with NaN is false, so a NaN limit would never refuse a call,
+    and infinity is not a limit. Pass None for no limit.
+    """
+    return _validate_usd(value, name=name, unit="US dollars")
+
+
+def validate_rate_usd(value: Optional[float], *, name: str = "usd_per_1k_tokens") -> Optional[float]:
+    """Return a price per 1,000 tokens as a float, or None. Refuses what validate_limit_usd refuses.
+
+    A NaN rate makes every cost NaN, which would switch a limit off.
+    """
+    return _validate_usd(value, name=name, unit="US dollars per 1,000 tokens")
+
+
+def validate_soft_pause_pct(value: float) -> float:
+    """Return ``soft_pause_pct`` as a float.
+
+    A NaN or negative value opens the early pause on the first call, even at $0.
+    Values above 1 are allowed: ``100`` turns the early pause off.
+    """
+    pct = _validate_usd(value, name="soft_pause_pct", unit="")
+    if pct is None:
+        raise ValueError("soft_pause_pct must be a finite, non-negative number, got None")
+    return pct
 
 
 class KazenBlock(RuntimeError):
@@ -94,7 +154,7 @@ class Enforcement:
         window_seconds: float = 60.0,
         logger: Optional[Any] = None,
     ) -> None:
-        self._max_cost_usd = float(max_cost_usd) if max_cost_usd is not None else None
+        self._max_cost_usd = validate_limit_usd(max_cost_usd, name="max_cost_usd")
         self._calls_per_minute = int(calls_per_minute) if calls_per_minute is not None else None
         self._window_seconds = float(window_seconds)
 
@@ -145,7 +205,16 @@ class Enforcement:
                         f"calls_per_minute exceeded: limit={self._calls_per_minute} window={self._window_seconds}s"
                     )
 
-                proj = float(projected_cost_usd or 0.0)
+                proj = _as_float(projected_cost_usd or 0.0)
+                if not math.isfinite(proj) or proj < 0:
+                    # A NaN projection would pass every comparison below, and a
+                    # negative one would make room under the limit.
+                    if self._max_cost_usd is not None:
+                        raise BudgetExceeded(
+                            f"projected cost is not a finite, non-negative number "
+                            f"({_short_repr(projected_cost_usd)}); limit={self._max_cost_usd:.6f}"
+                        )
+                    return 0.0
                 if self._max_cost_usd is not None:
                     projected_total = (
                         self._cumulative_cost_usd + self._pending_projected_usd + proj
@@ -183,8 +252,8 @@ class Enforcement:
         preparation fails after the local hold was acquired.
         """
         try:
-            released = float(projected_cost_usd or 0.0)
-            if released <= 0:
+            released = _as_float(projected_cost_usd or 0.0)
+            if not math.isfinite(released) or released <= 0:
                 return
             with self._lock:
                 self._pending_projected_usd = max(
@@ -211,17 +280,28 @@ class Enforcement:
 
         ``released_projection`` releases a prior ``check_local`` hold so pending exposure
         does not double-count with the recorded actual.
+
+        A cost that isn't a finite, non-negative number is charged at the call's hold
+        (``released_projection``) instead: adding NaN would switch the limit off, and
+        a negative cost would make room under it.
         """
         try:
             now = time.monotonic()
             with self._lock:
                 self._prune_locked(now)
                 self._call_timestamps.append(now)
-                released = float(released_projection or 0.0)
-                if released > 0:
-                    self._pending_projected_usd = max(0.0, self._pending_projected_usd - released)
+                released = _as_float(released_projection or 0.0)
+                hold = released if math.isfinite(released) and released > 0 else 0.0
+                if hold > 0:
+                    self._pending_projected_usd = max(0.0, self._pending_projected_usd - hold)
+                invalid_cost = False
+                charged = 0.0
                 if cost_usd is not None:
-                    self._cumulative_cost_usd += float(cost_usd)
+                    charged = _as_float(cost_usd)
+                    if not math.isfinite(charged) or charged < 0:
+                        invalid_cost = True
+                        charged = hold
+                    self._cumulative_cost_usd += charged
                 over_budget = (
                     enforce
                     and self._max_cost_usd is not None
@@ -232,10 +312,15 @@ class Enforcement:
         except Exception:
             self._log.exception("kazenai.enforcement.record_call_failed")
             return
+        if invalid_cost:
+            self._log.error(
+                f"kazenai.enforcement.invalid_cost_charged_at_hold "
+                f"cost_usd={_short_repr(cost_usd)} charged_usd={charged:.6f}"
+            )
         if over_budget:
             raise StreamCutoffError(
                 f"stream cutoff: budget exceeded mid-run total={cumulative:.6f} limit={limit:.6f}",
-                blocked_usd=float(cost_usd or 0.0),
+                blocked_usd=charged,
             )
 
     async def apply_server_decision(self, decision: Mapping[str, Any]) -> None:
@@ -251,7 +336,13 @@ class Enforcement:
 
             if "max_cost_usd" in decision:
                 val = decision["max_cost_usd"]
-                self._max_cost_usd = None if val is None else float(val)
+                try:
+                    self._max_cost_usd = validate_limit_usd(val, name="max_cost_usd")
+                except ValueError:
+                    # Keep the current limit: an unreadable value must not loosen it.
+                    self._log.error(
+                        f"kazenai.enforcement.server_limit_rejected max_cost_usd={_short_repr(val)}"
+                    )
 
             if "calls_per_minute" in decision:
                 val = decision["calls_per_minute"]

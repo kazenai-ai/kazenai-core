@@ -27,7 +27,7 @@ from .context import RunContext, get_current_context, use_context
 from .provider_errors import is_definitive_provider_rejection as _definitive_provider_rejection
 from .debug import DebugPrinter
 from ._dispatch_gate import install_dispatch_gate
-from .enforcement import BudgetExceeded, BudgetUnavailable, Enforcement, LoopDetected, RateLimitExceeded, StreamCutoffError, UnsupportedModeError
+from .enforcement import BudgetExceeded, BudgetUnavailable, Enforcement, LoopDetected, RateLimitExceeded, StreamCutoffError, UnsupportedModeError, validate_limit_usd, validate_rate_usd, validate_soft_pause_pct
 from .capture_policy import CaptureMode, build_content_ref, capture_disclosure, event_log_fields, resolve_capture_mode
 from .loop_detector import LOOP_GUARD_BLOCK, LOOP_GUARD_OFF, LOOP_GUARD_RECORD, LoopDetector, LoopScores, resolve_loop_guard
 from .finops import FinOpsConfig, FinOpsController
@@ -1614,6 +1614,10 @@ def patch_openai(
     Returns an `undo()` function that restores the original methods.
     """
 
+    # A NaN or infinite rate or cutoff would switch the limit or the cutoff off.
+    usd_per_1k_tokens = validate_rate_usd(usd_per_1k_tokens, name="usd_per_1k_tokens") or 0.0
+    stream_cutoff_usd = validate_limit_usd(stream_cutoff_usd, name="stream_cutoff_usd")
+
     if structlog is not None:
         log = structlog.get_logger(__name__)
     else:
@@ -2268,6 +2272,9 @@ def patch_anthropic(
 
     Returns an `undo()` function that restores the original methods.
     """
+    # A NaN or infinite rate or cutoff would switch the limit or the cutoff off.
+    usd_per_1k_tokens = validate_rate_usd(usd_per_1k_tokens, name="usd_per_1k_tokens") or 0.0
+    stream_cutoff_usd = validate_limit_usd(stream_cutoff_usd, name="stream_cutoff_usd")
     if structlog is not None:
         log = structlog.get_logger(__name__)
     else:
@@ -3099,6 +3106,12 @@ def monitor(
     """
 
     from kazenai.lifecycle_config import resolve_effective_lifecycle
+
+    # Refuse NaN, infinity and negative values before anything is set up: a NaN
+    # limit never refuses a call and a NaN cutoff never cuts a stream off.
+    max_budget_usd = validate_limit_usd(max_budget_usd, name="max_budget_usd")
+    stream_cutoff_usd = validate_limit_usd(stream_cutoff_usd, name="stream_cutoff_usd")
+    soft_pause_pct = validate_soft_pause_pct(soft_pause_pct)
 
     lifecycle = resolve_effective_lifecycle()
     if lifecycle.is_control and not os.getenv("KAZENAI_TIER_MISMATCH_MULTIPLIER", "").strip():
