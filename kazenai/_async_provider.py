@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .context import RunContext, get_current_context, use_context
 from ._dispatch_gate import install_dispatch_gate
-from .enforcement import Enforcement, UnsupportedModeError
+from .enforcement import Enforcement, UnsupportedModeError, validate_limit_usd, validate_rate_usd
 from .schema import KazenEvent, new_id, now_ms
 
 try:
@@ -108,6 +108,9 @@ def patch_openai_async(
     observe_unbounded: Sequence[str] = (),
     require_customer_id: bool = False,
 ) -> Callable[[], None]:
+    # A NaN or infinite rate or cutoff would switch the limit or the cutoff off.
+    usd_per_1k_tokens = validate_rate_usd(usd_per_1k_tokens, name="usd_per_1k_tokens")
+    stream_cutoff_usd = validate_limit_usd(stream_cutoff_usd, name="stream_cutoff_usd")
     m = _monitor_mod()
     from .attribution import assert_customer_id, use_attribution
     from .capture_policy import build_content_ref, capture_disclosure
@@ -711,6 +714,9 @@ def patch_anthropic_async(
     observe_unbounded: Sequence[str] = (),
     require_customer_id: bool = False,
 ) -> Callable[[], None]:
+    # A NaN or infinite rate or cutoff would switch the limit or the cutoff off.
+    usd_per_1k_tokens = validate_rate_usd(usd_per_1k_tokens, name="usd_per_1k_tokens")
+    stream_cutoff_usd = validate_limit_usd(stream_cutoff_usd, name="stream_cutoff_usd")
     m = _monitor_mod()
     from .attribution import assert_customer_id, use_attribution
     from .capture_policy import build_content_ref, capture_disclosure

@@ -3,6 +3,39 @@
 Notable changes to `kazenai`, newest first. Each release is also published on
 [GitHub Releases](https://github.com/kazenai-ai/kazenai-core/releases).
 
+## Unreleased
+
+### Fixed
+
+- **Spending limits, rates and stream cutoffs that aren't valid numbers are refused.**
+  Up to 1.2.6, `SharedBudget(float("nan"))` and `monitor(..., max_budget_usd=float("nan"))`
+  were accepted and then never refused a call, because every comparison with NaN is
+  false; the budget even reported $0 remaining. A NaN `usd_per_1k_tokens` on
+  `patch_openai()` or `patch_anthropic()` made every recorded cost NaN, and a NaN
+  `stream_cutoff_usd` never cut a stream off. NaN, infinity, negative numbers and
+  numbers too large for a float now raise `ValueError` when the limit or client is set
+  up. Use `None` for no limit. `Enforcement.apply_server_decision()` keeps the current
+  limit when it is given one of these values, and still applies the rest of the decision.
+- **A cost that isn't a valid number can no longer switch a limit off.** A recorded cost
+  that is NaN, infinite or negative is now charged at the amount held for that call
+  before it ran, and logged as `kazenai.enforcement.invalid_cost_charged_at_hold`.
+  Before, a NaN cost let every later call through, and a negative cost made room under
+  the limit. A projected cost that isn't a finite, non-negative number is refused when
+  a limit is set.
+
+### Changed
+
+- **A negative limit raises `ValueError`.** `Enforcement(max_cost_usd=-1)` and
+  `monitor(..., max_budget_usd=-1)` used to be accepted and then refused every call;
+  `SharedBudget` already refused them. A limit of `0` is still accepted.
+- **`True` and `False` are no longer read as $1 and $0.** Limits, rates and stream
+  cutoffs given as booleans raise `ValueError`.
+- **`monitor(..., soft_pause_pct=...)` must be a finite, non-negative number.** A NaN or negative
+  value used to open the pause on the first call, even at $0; both now raise `ValueError`.
+  Values above 1 still work: `100` turns the early pause off.
+
+These are local limits in one process. Agent FinOps reservations are unchanged.
+
 ## 1.2.6 - 2026-11-15
 
 A refused customer ID is reported as what it is, an over-limit refusal says what the

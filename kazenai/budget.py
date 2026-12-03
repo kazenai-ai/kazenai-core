@@ -20,16 +20,17 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from .enforcement import Enforcement
+from .enforcement import Enforcement, validate_limit_usd
 
 
 class SharedBudget:
     """A process-local USD cap shared across monitor() clients."""
 
     def __init__(self, max_usd: float, *, name: str = "") -> None:
-        if max_usd is None or float(max_usd) < 0:
-            raise ValueError("SharedBudget max_usd must be a non-negative number")
-        self.max_usd = float(max_usd)
+        limit = validate_limit_usd(max_usd, name="SharedBudget max_usd")
+        if limit is None:
+            raise ValueError("SharedBudget max_usd must be a finite, non-negative number of US dollars")
+        self.max_usd = limit
         self.name = name
         self._enforcement = Enforcement(max_cost_usd=self.max_usd)
 
