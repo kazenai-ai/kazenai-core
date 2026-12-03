@@ -3,7 +3,14 @@
 Notable changes to `kazenai`, newest first. Each release is also published on
 [GitHub Releases](https://github.com/kazenai-ai/kazenai-core/releases).
 
-## Unreleased
+## 1.2.7 - 2026-12-03
+
+A spending limit, rate or recorded cost that isn't a valid number (NaN, infinity or a
+negative number) can no longer switch a local limit off or make room under it.
+
+```bash
+python -m pip install "kazenai[openai]==1.2.7"
+```
 
 ### Fixed
 
