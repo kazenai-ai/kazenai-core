@@ -331,6 +331,15 @@ def test_expired_promotional_row_is_refused_under_control(monkeypatch):
     # gpt-5.6-sol declares a long-context band, so it needs the exact counter.
     counter = SimpleNamespace(count=lambda **_k: SimpleNamespace(input_tokens=1_000))
     client = SimpleNamespace(base_url="https://api.openai.com/v1", responses=SimpleNamespace(input_tokens=counter))
+    # Its promotional price has ended (catalog rates rechecked 2026-12-15), so
+    # give its rows an explicit end date to exercise the valid_until rule.
+    import dataclasses
+
+    rows = {
+        key: dataclasses.replace(row, valid_until="2026-11-22T00:00:00Z") if row.model == "gpt-5.6-sol" else row
+        for key, row in pc.BUNDLED.rows.items()
+    }
+    monkeypatch.setattr(pc, "BUNDLED", dataclasses.replace(pc.BUNDLED, rows=rows))
     monkeypatch.setattr(pc, "datetime", _Clock)
     _Clock.fixed = datetime(2026, 11, 1, tzinfo=timezone.utc)
     priced = prepare_provider_call(dict(kwargs), provider="openai", surface="responses", client=client)

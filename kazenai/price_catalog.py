@@ -38,6 +38,10 @@ from typing import Dict, Iterable, Mapping, Optional, Tuple
 
 CATALOG_VERSION = "2026-10-17"
 VERIFIED_ON = "2026-10-17"
+# Token rates were matched again to the four providers' pricing pages on this
+# date. A certified row carries it; a row no longer on its page keeps the date
+# it was last matched and is uncertified.
+RATES_RECHECKED_ON = "2026-12-15"
 ROUNDING_RULE = "decimal_half_even_to_nanos_then_ceil_micro_usd"
 
 OPENAI_SOURCE = "https://developers.openai.com/api/docs/pricing"
@@ -267,7 +271,7 @@ def _row(
     certified: bool = True,
     label: str = "catalog",
     version: str = CATALOG_VERSION,
-    verified: str = VERIFIED_ON,
+    verified: Optional[str] = None,
     scheduled: Tuple[Tuple[str, RateVector], ...] = (),
     valid_until: Optional[str] = None,
 ) -> CatalogRow:
@@ -280,7 +284,7 @@ def _row(
         rates=rates,
         certified=certified,
         source_url=source,
-        verified_on=verified,
+        verified_on=verified or (RATES_RECHECKED_ON if certified else VERIFIED_ON),
         long_context_threshold=threshold,
         pricing_rule=rule,
         label=label,
@@ -290,10 +294,19 @@ def _row(
     )
 
 
-# GPT-5.6 Sol's promotional price is published "at least through November 21,
-# 2026" (pricing page, checked 2026-10-17). After that the row is uncertified
-# until a newer catalog confirms the price; it is never silently kept.
-GPT_56_SOL_PROMO_VALID_UNTIL = "2026-11-22T00:00:00Z"
+# GPT-5.6 Sol's promotional $4/$20 price ended; on 2026-12-15 the pricing page
+# lists $5/$30 as its Standard price with no end date.
+# OpenAI models no longer on the pricing page on 2026-12-15 (the page has no
+# legacy section). They stay uncertified, refused under Control, until a page
+# lists them again.
+_OPENAI_OFF_PAGE = frozenset({
+    "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-pro", "gpt-4.1-nano", "gpt-4o-2024-05-13",
+    "o1", "o1-pro", "o3", "o3-pro", "o3-mini", "o4-mini",
+})
+# Gemini 2.5 Flash and 2.5 Pro were shut down on 2026-12-01 (deprecations page,
+# checked 2026-12-15) and have no section on the pricing page; Google routes
+# their requests to other models. Uncertified for the same reason.
+_GOOGLE_OFF_PAGE = frozenset({"gemini-2.5-flash", "gemini-2.5-pro"})
 # Gemini 3.6 Flash and 3.8 Flash double "starting January 1, 2027" (pricing page,
 # checked 2026-10-17). Applied one day early so no time zone can under-price.
 GEMINI_FLASH_2027_EFFECTIVE = "2026-12-31T00:00:00Z"
@@ -301,11 +314,15 @@ GEMINI_FLASH_2027_EFFECTIVE = "2026-12-31T00:00:00Z"
 # (model, in, cached, write, out, long_in, long_cached, long_write, long_out)
 # long_* None means the page has no long-context price band.
 _OPENAI_STANDARD: tuple = (
+    ("gpt-6.3-astra", "8", "0.40", "10", "40", "16", "0.80", "20", "60"),
+    ("gpt-6.2-astra", "8", "0.40", "10", "40", "16", "0.80", "20", "60"),
+    ("gpt-6.2-sol", "2", "0.10", "2.50", "10", "4", "0.20", "5", "15"),
+    ("gpt-6.1-terra", "1", "0.05", "1.25", "5", "2", "0.10", "2.50", "7.50"),
     ("gpt-6-astra", "10", "1", "12.50", "50", "20", "2", "25", "75"),
     ("gpt-6.1-sol", "2", "0.10", "2.50", "10", "4", "0.20", "5", "15"),
     ("gpt-6-sol", "2", "0.20", "2.50", "10", "4", "0.40", "5", "15"),
     ("gpt-6-luna", "0.10", "0.01", "0.125", "0.50", "0.20", "0.02", "0.25", "0.75"),
-    ("gpt-5.6-sol", "4", "0.40", "5", "20", "8", "0.80", "10", "30"),
+    ("gpt-5.6-sol", "5", "0.50", "6.25", "30", "10", "1", "12.50", "45"),
     ("gpt-5.6-terra", "2", "0.20", "2.50", "12", "4", "0.40", "5", "18"),
     ("gpt-5.6-luna", "0.20", "0.02", "0.25", "1.20", "0.40", "0.04", "0.50", "1.80"),
     ("gpt-5.5", "5", "0.50", None, "30", "10", "1", None, "45"),
@@ -338,6 +355,7 @@ _OPENAI_STANDARD: tuple = (
 # Anthropic: in, write 5m, write 1h, cache read, out. Read is the published
 # hit price (0.1x except where the page states 0.025x or 0.05x).
 _ANTHROPIC_STANDARD: tuple = (
+    ("claude-fable-5-2", "8", "10", "16", "0.20", "40"),
     ("claude-fable-5-1", "10", "12.50", "20", "0.25", "50"),
     ("claude-fable-5", "10", "12.50", "20", "1", "50"),
     ("claude-opus-5-5", "4", "5", "8", "0.20", "20"),
@@ -358,7 +376,7 @@ _ANTHROPIC_STANDARD: tuple = (
 def _openai_rows() -> Iterable[CatalogRow]:
     for model, inp, cached, write, out, lin, lc, lw, lo in _OPENAI_STANDARD:
         threshold = OPENAI_LONG_THRESHOLD if lin is not None else None
-        valid_until = GPT_56_SOL_PROMO_VALID_UNTIL if model == "gpt-5.6-sol" else None
+        certified = model not in _OPENAI_OFF_PAGE
         yield _row(
             "openai",
             model,
@@ -369,7 +387,7 @@ def _openai_rows() -> Iterable[CatalogRow]:
             OPENAI_SOURCE,
             threshold=threshold,
             rule="openai_standard_short",
-            valid_until=valid_until,
+            certified=certified,
         )
         if lin is not None:
             yield _row(
@@ -382,7 +400,7 @@ def _openai_rows() -> Iterable[CatalogRow]:
                 OPENAI_SOURCE,
                 threshold=threshold,
                 rule="openai_standard_long",
-                valid_until=valid_until,
+                certified=certified,
             )
     # Certified unexpected reported tiers for gpt-4o. Priority processing was
     # renamed Fast on the pricing page (2026-07-30); the installed SDK still
@@ -507,6 +525,7 @@ def _google_rows() -> Iterable[CatalogRow]:
             GOOGLE_SOURCE,
             threshold=threshold,
             rule="gemini_text_standard",
+            certified=model not in _GOOGLE_OFF_PAGE,
             scheduled=scheduled_2027.get(model, ()),
         )
     yield _row(
@@ -519,6 +538,7 @@ def _google_rows() -> Iterable[CatalogRow]:
         GOOGLE_SOURCE,
         threshold=GEMINI_25_PRO_THRESHOLD,
         rule="gemini_2_5_pro_long",
+        certified="gemini-2.5-pro" not in _GOOGLE_OFF_PAGE,
     )
 
 
