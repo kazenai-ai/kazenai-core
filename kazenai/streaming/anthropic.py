@@ -109,13 +109,23 @@ def observe_anthropic_event(event: Any) -> Tuple[str, Optional[StreamUsage]]:
     return text, usage
 
 
+def _usage_from_message(msg: Any) -> Optional[StreamUsage]:
+    """Usage from the SDK's accumulated message, final only once the message finished.
+
+    When the stream ends early, the SDK still returns the message built so far, whose
+    usage is the ``message_start`` snapshot (about one output token).
+    """
+    unfinished = hasattr(msg, "stop_reason") and msg.stop_reason is None
+    return _usage_from_obj(getattr(msg, "usage", None), authoritative=not unfinished)
+
+
 def _final_usage_from_stream(stream: Any) -> Optional[StreamUsage]:
     # Prefer get_final_message only when the stream is already exhausted/complete.
     get_final = getattr(stream, "get_final_message", None)
     if callable(get_final):
         try:
             msg = get_final()
-            return _usage_from_obj(getattr(msg, "usage", None))
+            return _usage_from_message(msg)
         except Exception:
             return None
     return None
@@ -143,7 +153,7 @@ class AnthropicEnteredStreamProxy(StreamIteratorProxy):
             if not self._attempt.finalized:
                 self._attempt.finalize(StreamOutcome.PROVIDER_ERROR, error=exc)
             raise
-        usage = _usage_from_obj(getattr(msg, "usage", None))
+        usage = _usage_from_message(msg)
         if not self._attempt.finalized:
             self._attempt.finalize(StreamOutcome.COMPLETE, usage=usage)
         return msg
@@ -261,7 +271,7 @@ async def _final_usage_from_stream_async(stream: Any) -> Optional[StreamUsage]:
             msg = get_final()
             if hasattr(msg, "__await__"):
                 msg = await msg
-            return _usage_from_obj(getattr(msg, "usage", None))
+            return _usage_from_message(msg)
         except Exception:
             return None
     return None
@@ -293,7 +303,7 @@ class AnthropicAsyncEnteredStreamProxy(AsyncStreamIteratorProxy):
                     self._attempt, StreamOutcome.PROVIDER_ERROR, error=exc
                 )
             raise
-        usage = _usage_from_obj(getattr(msg, "usage", None))
+        usage = _usage_from_message(msg)
         if not self._attempt.finalized:
             from .proxy import _finalize_attempt
 

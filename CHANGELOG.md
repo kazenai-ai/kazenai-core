@@ -3,6 +3,65 @@
 Notable changes to `kazenai`, newest first. Each release is also published on
 [GitHub Releases](https://github.com/kazenai-ai/kazenai-core/releases).
 
+## 1.2.8 - 2026-12-30
+
+A local limit works without an account, and holds when a call's cost is unknown or the
+limit check itself fails. Model prices are rechecked against the providers' pages.
+
+```bash
+python -m pip install "kazenai[openai]==1.2.8"
+```
+
+### Fixed
+
+- **`max_budget_usd` and `SharedBudget` work without Agent FinOps.** The README quick
+  start raised `BudgetUnavailable: FinOps URL not configured` unless `KAZENAI_ENV=dev`
+  was set. With a local spending limit and nothing that points at Agent FinOps, calls now
+  run on that limit alone, and one warning per process says so. Calls are still refused
+  when Agent FinOps is only partly set up, in staging or production mode, with
+  `require_customer_id=True`, and when there is no local limit either. "Partly set up"
+  means there is no FinOps URL, but any `KAZENAI_FINOPS_*` variable is present (an empty
+  one counts), or `KAZENAI_API_KEY`, `KAZENAI_INGEST_URL`, `KAZENAI_ENFORCEMENT_MODE`,
+  `KAZENAI_ENFORCEMENT_OWNER`, `KAZENAI_CONTROL_PROFILE` or `KAZENAI_PROFILE`. The error
+  now says what to set.
+- **A call whose cost is unknown counts against the local limit.** It counted as $0, so
+  such calls were never stopped. It now counts at the amount held for it before it ran:
+  a response or stream without usage, a stream closed or cut off early, a cancelled call,
+  a timeout or dropped connection after sending, and a 5xx answer. A call that can't have
+  cost anything stays free: a 4xx refusal (except 408, 409 and 499), a connection that
+  was never made, or a call that fails before it is sent, such as one with a bad argument.
+- **Retries inside the provider SDK count too.** Each attempt that may have been billed
+  counts at the hold, also when a later attempt succeeds or is refused. The OpenAI and
+  Anthropic clients retry twice by default. A retry goes out on the first attempt's hold,
+  so one call can pass the limit by up to one hold per retry: build the client with
+  `max_retries=0`, as in the examples, to keep the limit exact.
+- **An Anthropic stream that ends before its final usage is no longer priced from its
+  first event.** `messages.stream(...)` took the opening snapshot (about one output token)
+  as the final usage. The cost is now unknown: it counts at its hold locally, and stays
+  pending in Agent FinOps instead of settling too low.
+- **A local limit check that fails refuses the call.** An internal error in
+  `Enforcement.check_local()` was logged and the call was sent. With a limit set, it now
+  raises `BudgetUnavailable`. Reported by reading the code; no input is known to cause it.
+- **The README and quick start install a `kazenai-finops` version that exists.** They
+  named 1.2.3, which was never published; they now name 1.2.6.
+
+### Changed
+
+- **Model prices rechecked on 2026-12-15** against the OpenAI, Anthropic, Google and
+  DeepSeek pricing pages ([price catalog](https://github.com/kazenai-ai/kazenai-core/blob/main/docs/PRICE_CATALOG.md)):
+  - `gpt-5.6-sol` is priced at $5 input and $30 output per million tokens. Its $4 and $20
+    promotional price ended, and Control refused the model after 2026-11-22.
+  - Added: `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra` and
+    `claude-fable-5-2`.
+  - No longer on a pricing page: `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro`,
+    `gpt-4.1-nano`, `gpt-4o-2024-05-13`, `o1`, `o1-pro`, `o3`, `o3-pro`, `o3-mini`,
+    `o4-mini`, `gemini-2.5-flash` and `gemini-2.5-pro`. With Agent FinOps connected
+    (Control), calls to them are refused. Local limits still use their last known price.
+- `Enforcement.snapshot()` and `SharedBudget.snapshot()` gain `unknown_cost_usd`: the part
+  of the total that is a held estimate, not a reported cost. `BudgetExceeded` names that
+  amount when there is one. The hold covers the call's full output limit, so set
+  `max_tokens` to keep it small.
+
 ## 1.2.7 - 2026-12-03
 
 A spending limit, rate or recorded cost that isn't a valid number (NaN, infinity or a

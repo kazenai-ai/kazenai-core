@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from .context import RunContext, get_current_context, use_context
 from ._dispatch_gate import install_dispatch_gate
 from .enforcement import Enforcement, UnsupportedModeError, validate_limit_usd, validate_rate_usd
+from .provider_errors import unreported_attempts
 from .schema import KazenEvent, new_id, now_ms
 
 try:
@@ -70,8 +71,8 @@ async def _helper_inner_create_bypass_async(token_var, gate_scope=nullcontext):
     token = token_var.set(True)
     try:
         # The stream helper dispatches during __aenter__, after it reserved.
-        with gate_scope():
-            yield
+        with gate_scope() as dispatch:
+            yield dispatch
     finally:
         token_var.reset(token)
 
@@ -223,6 +224,7 @@ def patch_openai_async(
                 )
                 held_projection, reserved_cost_usd = await m._reserve_with_local_hold_async(
                     enforcement=enforcement,
+                    require_customer_id=require_customer_id,
                     projected_cost_usd=projected,
                     reserve_kwargs={
                         "org_id": step_ctx.org_id,
@@ -250,6 +252,7 @@ def patch_openai_async(
                 )
 
                 attempt = None
+                dispatch = None  # what this call sent; set by the gate at dispatch
                 if is_stream:
 
                     def _emit(attempt, settle_cost, tokens_used, error):
@@ -323,7 +326,9 @@ def patch_openai_async(
                             reservation_id=getattr(reserved_cost_usd, "reservation_id", None),
                             decision_id=getattr(reserved_cost_usd, "decision_id", None),
                         ),
-                    ), gate_scope():
+                    ), gate_scope() as dispatch:
+                        if attempt is not None:
+                            attempt.dispatch_record = dispatch
                         resp = await fn(*args, **call_kwargs)
                 except Exception as exc:
                     rejected = m._definitive_provider_rejection(exc)
@@ -343,7 +348,9 @@ def patch_openai_async(
                                 actual_cost_usd=0.0 if rejected else None,
                             )
                         enforcement.record_call(
-                            cost_usd=0.0, released_projection=held_projection
+                            cost_usd=None,
+                            released_projection=held_projection,
+                            unknown_attempts=unreported_attempts(dispatch, cost_known=False, error=exc),
                         )
                     raise
                 except BaseException as cancel_exc:
@@ -358,16 +365,23 @@ def patch_openai_async(
                             )
                         except Exception:
                             pass
-                    elif reserved_cost_usd is not None:
-                        try:
-                            await m._try_mark_stream_pending_async(
-                                org_id=step_ctx.org_id,
-                                workspace_id=step_ctx.workspace_id,
-                                run_id=step_ctx.run_id,
-                                reserved_cost_usd=reserved_cost_usd,
-                            )
-                        except Exception:
-                            pass
+                    else:
+                        # Cancelled after dispatch: the provider may still bill it.
+                        enforcement.record_call(
+                            cost_usd=None,
+                            released_projection=held_projection,
+                            unknown_attempts=unreported_attempts(dispatch, cost_known=False),
+                        )
+                        if reserved_cost_usd is not None:
+                            try:
+                                await m._try_mark_stream_pending_async(
+                                    org_id=step_ctx.org_id,
+                                    workspace_id=step_ctx.workspace_id,
+                                    run_id=step_ctx.run_id,
+                                    reserved_cost_usd=reserved_cost_usd,
+                                )
+                            except Exception:
+                                pass
                     raise
 
                 if is_stream:
@@ -429,7 +443,9 @@ def patch_openai_async(
                             except Exception:
                                 pass
                 enforcement.record_call(
-                    cost_usd=cost_usd, released_projection=held_projection
+                    cost_usd=cost_usd,
+                    released_projection=held_projection,
+                    unknown_attempts=unreported_attempts(dispatch, cost_known=cost_usd is not None),
                 )
                 try:
                     event = KazenEvent(
@@ -572,6 +588,7 @@ def patch_openai_async(
                     assert_customer_id(require_customer_id)
                     held_projection, reserved_cost_usd = await m._reserve_with_local_hold_async(
                         enforcement=enforcement,
+                        require_customer_id=require_customer_id,
                         projected_cost_usd=projected,
                         reserve_kwargs={
                             "org_id": step_ctx.org_id,
@@ -809,6 +826,7 @@ def patch_anthropic_async(
                 )
                 held_projection, reserved_cost_usd = await m._reserve_with_local_hold_async(
                     enforcement=enforcement,
+                    require_customer_id=require_customer_id,
                     projected_cost_usd=projected,
                     reserve_kwargs={
                         "org_id": step_ctx.org_id,
@@ -834,6 +852,7 @@ def patch_anthropic_async(
                     reserved_cost_usd=reserved_cost_usd,
                 )
                 attempt = None
+                dispatch = None  # what this call sent; set by the gate at dispatch
                 if is_stream:
 
                     def _emit(attempt, settle_cost, tokens_used, error):
@@ -906,7 +925,9 @@ def patch_anthropic_async(
                             reservation_id=getattr(reserved_cost_usd, "reservation_id", None),
                             decision_id=getattr(reserved_cost_usd, "decision_id", None),
                         ),
-                    ), gate_scope():
+                    ), gate_scope() as dispatch:
+                        if attempt is not None:
+                            attempt.dispatch_record = dispatch
                         resp = await fn(*args, **call_kwargs)
                 except Exception as exc:
                     rejected = m._definitive_provider_rejection(exc)
@@ -926,7 +947,9 @@ def patch_anthropic_async(
                                 actual_cost_usd=0.0 if rejected else None,
                             )
                         enforcement.record_call(
-                            cost_usd=0.0, released_projection=held_projection
+                            cost_usd=None,
+                            released_projection=held_projection,
+                            unknown_attempts=unreported_attempts(dispatch, cost_known=False, error=exc),
                         )
                     raise
                 except BaseException as cancel_exc:
@@ -940,16 +963,23 @@ def patch_anthropic_async(
                             )
                         except Exception:
                             pass
-                    elif reserved_cost_usd is not None:
-                        try:
-                            await m._try_mark_stream_pending_async(
-                                org_id=step_ctx.org_id,
-                                workspace_id=step_ctx.workspace_id,
-                                run_id=step_ctx.run_id,
-                                reserved_cost_usd=reserved_cost_usd,
-                            )
-                        except Exception:
-                            pass
+                    else:
+                        # Cancelled after dispatch: the provider may still bill it.
+                        enforcement.record_call(
+                            cost_usd=None,
+                            released_projection=held_projection,
+                            unknown_attempts=unreported_attempts(dispatch, cost_known=False),
+                        )
+                        if reserved_cost_usd is not None:
+                            try:
+                                await m._try_mark_stream_pending_async(
+                                    org_id=step_ctx.org_id,
+                                    workspace_id=step_ctx.workspace_id,
+                                    run_id=step_ctx.run_id,
+                                    reserved_cost_usd=reserved_cost_usd,
+                                )
+                            except Exception:
+                                pass
                     raise
 
                 if is_stream:
@@ -1006,7 +1036,9 @@ def patch_anthropic_async(
                             except Exception:
                                 pass
                 enforcement.record_call(
-                    cost_usd=cost_usd, released_projection=held_projection
+                    cost_usd=cost_usd,
+                    released_projection=held_projection,
+                    unknown_attempts=unreported_attempts(dispatch, cost_known=cost_usd is not None),
                 )
                 try:
                     event = KazenEvent(
@@ -1122,6 +1154,7 @@ def patch_anthropic_async(
                         assert_customer_id(require_customer_id)
                         held_projection, reserved_cost_usd = await m._reserve_with_local_hold_async(
                             enforcement=enforcement,
+                            require_customer_id=require_customer_id,
                             projected_cost_usd=projected,
                             reserve_kwargs={
                                 "org_id": step_ctx.org_id,

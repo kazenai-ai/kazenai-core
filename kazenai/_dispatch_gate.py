@@ -26,6 +26,9 @@ A request passes when:
 
 Anything else raises ``UnsupportedModeError`` before it is sent.
 
+The gate also records what happened to each request a guarded call sent
+(``DispatchRecord``), so a retry inside the SDK is not lost from the local limit.
+
 Boundary: this covers everything sent through a monitored client. It does not
 stop code that holds the provider key and builds a new client, sends raw HTTP,
 or keeps a reference to the SDK's private ``_client`` taken before ``monitor()``.
@@ -35,13 +38,15 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from .enforcement import UnsupportedModeError
+from .provider_errors import DispatchRecord
 
-# Capabilities of the gates whose guarded wrappers are dispatching right now.
-_AUTHORIZED: ContextVar[FrozenSet[object]] = ContextVar("kazenai_dispatch_authorized", default=frozenset())
+# Capabilities of the gates whose guarded wrappers are dispatching right now, each with
+# the record of the call it is dispatching.
+_AUTHORIZED: ContextVar[Mapping[object, DispatchRecord]] = ContextVar("kazenai_dispatch_authorized", default={})
 
 # Methods that never start paid work.
 _SAFE_METHODS = frozenset({"get", "head", "options", "delete"})
@@ -98,15 +103,26 @@ class DispatchGate:
         self._capability = object()
         self.base_path = _normalize_path(base_path)
         self.allow_unmetered = tuple(str(p) for p in allow_unmetered or ())
+        # Whether the client still sends through this gate (a second monitor() replaces it).
+        self.is_live: Callable[[], bool] = lambda: False
 
     @contextmanager
-    def authorized(self) -> Iterator[None]:
-        """Requests this gate sees inside the block were checked by a guarded wrapper."""
-        token = _AUTHORIZED.set(_AUTHORIZED.get() | {self._capability})
+    def authorized(self) -> Iterator[Optional[DispatchRecord]]:
+        """Requests this gate sees inside the block were checked by a guarded wrapper.
+
+        Yields the record of those requests, or None when the client no longer sends
+        through this gate: an empty record would then wrongly mean nothing was sent.
+        """
+        record = DispatchRecord()
+        token = _AUTHORIZED.set({**_AUTHORIZED.get(), self._capability: record})
         try:
-            yield
+            yield record if self.is_live() else None
         finally:
             _AUTHORIZED.reset(token)
+
+    def record(self) -> Optional[DispatchRecord]:
+        """The record of the guarded call dispatching through this gate, if any."""
+        return _AUTHORIZED.get().get(self._capability)
 
     def endpoint(self, url_path: str) -> str:
         """The API endpoint for a request path, without the client's base path or /v1."""
@@ -159,13 +175,31 @@ def _gated_class(base: type, is_async: bool) -> type:
 
         async def send(self: Any, request: Any, **kwargs: Any) -> Any:
             self._kazenai_gate.check(request.method, request.url.path)
-            return await base.send(self, request, **kwargs)
+            record = self._kazenai_gate.record()
+            try:
+                response = await base.send(self, request, **kwargs)
+            except BaseException as exc:
+                if record is not None:
+                    record.failed(exc)
+                raise
+            if record is not None:
+                record.answered(response.status_code)
+            return response
 
     else:
 
         def send(self: Any, request: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
             self._kazenai_gate.check(request.method, request.url.path)
-            return base.send(self, request, **kwargs)
+            record = self._kazenai_gate.record()
+            try:
+                response = base.send(self, request, **kwargs)
+            except BaseException as exc:
+                if record is not None:
+                    record.failed(exc)
+                raise
+            if record is not None:
+                record.answered(response.status_code)
+            return response
 
     def __del__(self: Any) -> None:
         # The view shares the original client's state; closing is the owner's job.
@@ -218,6 +252,7 @@ def install_dispatch_gate(
         setattr(client, GATE_ATTR, gate)
     except Exception:
         return None
+    gate.is_live = lambda: getattr(client, "_client", None) is view
     patches.append((client, "_client", inner))
     _gate_request_method(client, gate, patches, is_async=is_async)
     return gate
