@@ -24,6 +24,7 @@ except Exception:  # pragma: no cover
     structlog = None
 
 from .context import RunContext, get_current_context, use_context
+from .provider_errors import unreported_attempts
 from .provider_errors import is_definitive_provider_rejection as _definitive_provider_rejection
 from .debug import DebugPrinter
 from ._dispatch_gate import install_dispatch_gate
@@ -746,15 +747,61 @@ def _try_reserve_budget(
         raise
 
 
+# Taken once and never released: the first caller to get it logs the notice.
+_LOCAL_LIMIT_NOTICE = threading.Lock()
+
+# Any of these, or any KAZENAI_FINOPS_* name, means the process expects more than a
+# local limit. Only the names are read; one that is set but empty still counts.
+_SHARED_LIMIT_ENV = frozenset(
+    {
+        "KAZENAI_API_KEY",
+        "KAZENAI_INGEST_URL",
+        "KAZENAI_ENFORCEMENT_MODE",
+        "KAZENAI_ENFORCEMENT_OWNER",
+        "KAZENAI_CONTROL_PROFILE",
+        "KAZENAI_PROFILE",
+    }
+)
+
+
+def _local_limit_only(enforcement: Enforcement, *, require_customer_id: bool) -> bool:
+    """True when the local spending limit is the only one this process asked for.
+
+    Such a call runs on ``max_budget_usd`` / ``SharedBudget`` alone, with no account.
+    Anything that points at Agent FinOps keeps the call fail-closed instead: a
+    ``KAZENAI_FINOPS_*`` setting (a key without its URL, for example), staging or
+    production mode, or ``require_customer_id``, whose limits only FinOps can hold.
+    """
+    from .deployment import is_production_like
+    from .enforcement_owner import should_skip_sdk_reserve
+
+    if require_customer_id or enforcement.remaining_budget_usd() is None:
+        return False
+    if any(name in _SHARED_LIMIT_ENV or name.startswith("KAZENAI_FINOPS_") for name in os.environ):
+        return False
+    if is_production_like() or should_skip_sdk_reserve():
+        return False
+    if _LOCAL_LIMIT_NOTICE.acquire(blocking=False):
+        _monitor_log().warning(
+            "kazenai.local_limit_only: Agent FinOps is not configured, so only the local "
+            "spending limit applies, in this process. Set KAZENAI_FINOPS_URL and "
+            "KAZENAI_FINOPS_API_KEY for limits per customer and across processes."
+        )
+    return True
+
+
 def _reserve_with_local_hold(
     *,
     enforcement: Enforcement,
     projected_cost_usd: float,
     reserve_kwargs: Mapping[str, Any],
+    require_customer_id: bool = False,
 ) -> Tuple[float, Any]:
     """Acquire local + shared admission and unwind local state on denial."""
     held_projection = enforcement.check_local(projected_cost_usd=projected_cost_usd)
     try:
+        if _local_limit_only(enforcement, require_customer_id=require_customer_id):
+            return held_projection, None
         reserved = _try_reserve_budget(**dict(reserve_kwargs))
     except Exception:
         enforcement.release_projection(held_projection)
@@ -807,9 +854,12 @@ async def _reserve_with_local_hold_async(
     enforcement: Enforcement,
     projected_cost_usd: float,
     reserve_kwargs: Mapping[str, Any],
+    require_customer_id: bool = False,
 ) -> Tuple[float, Any]:
     held_projection = enforcement.check_local(projected_cost_usd=projected_cost_usd)
     try:
+        if _local_limit_only(enforcement, require_customer_id=require_customer_id):
+            return held_projection, None
         reserved = await _try_reserve_budget_async(**dict(reserve_kwargs))
     except Exception:
         enforcement.release_projection(held_projection)
@@ -1655,8 +1705,8 @@ def patch_openai(
     @contextmanager
     def _helper_scope():
         # A stream helper dispatches through the SDK during __enter__, after it reserved.
-        with _helper_inner_create_bypass(), gate_scope():
-            yield
+        with _helper_inner_create_bypass(), gate_scope() as dispatch:
+            yield dispatch
 
     def _wrap(fn: Callable[..., Any], *, method: str) -> Callable[..., Any]:
         is_responses = method.startswith("openai.responses")
@@ -1757,6 +1807,7 @@ def patch_openai(
                 projected = _precall_projection_usd(call_kwargs, usd_per_1k_tokens)
                 held_projection, reserved_cost_usd = _reserve_with_local_hold(
                     enforcement=enforcement,
+                    require_customer_id=require_customer_id,
                     projected_cost_usd=projected,
                     reserve_kwargs={
                         "org_id": step_ctx.org_id,
@@ -1785,6 +1836,7 @@ def patch_openai(
 
                 started = time.perf_counter()
                 attempt = None
+                dispatch = None  # what this call sent; set by the gate at dispatch
                 if is_stream:
                     def _emit(attempt, settle_cost, tokens_used, error):
                         _emit_stream_model_call(
@@ -1859,7 +1911,9 @@ def patch_openai(
                             reservation_id=getattr(reserved_cost_usd, "reservation_id", None),
                             decision_id=getattr(reserved_cost_usd, "decision_id", None),
                         ),
-                    ), gate_scope():
+                    ), gate_scope() as dispatch:
+                        if attempt is not None:
+                            attempt.dispatch_record = dispatch
                         resp = fn(*args, **call_kwargs)
                 except Exception as exc:
                     rejected = _definitive_provider_rejection(exc)
@@ -1870,6 +1924,7 @@ def patch_openai(
                         )
                     else:
                         # Dispatched (or dispatch attempted): keep unresolved exposure, never invent zero.
+                        # The local limit does the same: an unknown cost counts at its hold.
                         # A definitive 4xx refusal settles at exactly $0 and releases the hold.
                         if reserved_cost_usd is not None:
                             _try_mark_stream_pending(
@@ -1880,8 +1935,9 @@ def patch_openai(
                                 actual_cost_usd=0.0 if rejected else None,
                             )
                         enforcement.record_call(
-                            cost_usd=0.0,
+                            cost_usd=None,
                             released_projection=held_projection,
+                            unknown_attempts=unreported_attempts(dispatch, cost_known=False, error=exc),
                         )
                     raise
 
@@ -1928,7 +1984,11 @@ def patch_openai(
                                 actual_cost_usd=float(cost_usd),
                             )
 
-                enforcement.record_call(cost_usd=cost_usd, released_projection=held_projection)
+                enforcement.record_call(
+                    cost_usd=cost_usd,
+                    released_projection=held_projection,
+                    unknown_attempts=unreported_attempts(dispatch, cost_known=cost_usd is not None),
+                )
                 snap2 = enforcement.snapshot()
 
                 dbg.post_call(
@@ -2108,6 +2168,7 @@ def patch_openai(
                     assert_customer_id(require_customer_id)
                     held_projection, reserved_cost_usd = _reserve_with_local_hold(
                         enforcement=enforcement,
+                        require_customer_id=require_customer_id,
                         projected_cost_usd=projected,
                         reserve_kwargs={
                             "org_id": step_ctx.org_id,
@@ -2311,8 +2372,8 @@ def patch_anthropic(
     @contextmanager
     def _helper_scope():
         # A stream helper dispatches through the SDK during __enter__, after it reserved.
-        with _helper_inner_create_bypass(), gate_scope():
-            yield
+        with _helper_inner_create_bypass(), gate_scope() as dispatch:
+            yield dispatch
 
     def _wrap(fn: Callable[..., Any], *, method: str) -> Callable[..., Any]:
         def wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -2373,6 +2434,7 @@ def patch_anthropic(
                 projected = _precall_projection_usd(call_kwargs, usd_per_1k_tokens)
                 held_projection, reserved_cost_usd = _reserve_with_local_hold(
                     enforcement=enforcement,
+                    require_customer_id=require_customer_id,
                     projected_cost_usd=projected,
                     reserve_kwargs={
                         "org_id": step_ctx.org_id,
@@ -2399,6 +2461,7 @@ def patch_anthropic(
                 )
                 started = time.perf_counter()
                 attempt = None
+                dispatch = None  # what this call sent; set by the gate at dispatch
                 if is_stream:
                     from .streaming.anthropic import wrap_anthropic_event_stream
                     from .streaming.lifecycle import StreamAttempt, StreamOutcome
@@ -2473,7 +2536,9 @@ def patch_anthropic(
                             reservation_id=getattr(reserved_cost_usd, "reservation_id", None),
                             decision_id=getattr(reserved_cost_usd, "decision_id", None),
                         ),
-                    ), gate_scope():
+                    ), gate_scope() as dispatch:
+                        if attempt is not None:
+                            attempt.dispatch_record = dispatch
                         resp = fn(*args, **call_kwargs)
                 except Exception as exc:
                     rejected = _definitive_provider_rejection(exc)
@@ -2493,8 +2558,9 @@ def patch_anthropic(
                                 actual_cost_usd=0.0 if rejected else None,
                             )
                         enforcement.record_call(
-                            cost_usd=0.0,
+                            cost_usd=None,
                             released_projection=held_projection,
+                            unknown_attempts=unreported_attempts(dispatch, cost_known=False, error=exc),
                         )
                     raise
 
@@ -2537,7 +2603,11 @@ def patch_anthropic(
                                 actual_cost_usd=float(cost_usd),
                             )
 
-                enforcement.record_call(cost_usd=cost_usd, released_projection=held_projection)
+                enforcement.record_call(
+                    cost_usd=cost_usd,
+                    released_projection=held_projection,
+                    unknown_attempts=unreported_attempts(dispatch, cost_known=cost_usd is not None),
+                )
 
                 try:
                     event = KazenEvent(
@@ -2692,6 +2762,7 @@ def patch_anthropic(
                             assert_customer_id(require_customer_id)
                             held_projection, reserved_cost_usd = _reserve_with_local_hold(
                                 enforcement=enforcement,
+                                require_customer_id=require_customer_id,
                                 projected_cost_usd=projected,
                                 reserve_kwargs={
                                     "org_id": step_ctx.org_id,

@@ -36,13 +36,13 @@ KazenAI:            Pre-flight check → BLOCKED → LLM call never made
 ## Install
 
 ```bash
-python -m pip install "kazenai[openai]==1.2.7"
+python -m pip install "kazenai[openai]==1.2.8"
 # Most teams install the customer package instead:
-python -m pip install "kazenai-finops[openai]==1.2.3"
+python -m pip install "kazenai-finops[openai]==1.2.6"
 # Anthropic:
-# python -m pip install "kazenai-finops[anthropic]==1.2.3"
+# python -m pip install "kazenai-finops[anthropic]==1.2.6"
 # Both providers:
-# python -m pip install "kazenai-finops[providers]==1.2.3"
+# python -m pip install "kazenai-finops[providers]==1.2.6"
 ```
 
 `kazenai-finops` re-exports this SDK and is the recommended install for product integrations.
@@ -95,6 +95,10 @@ Illustrative debug output — not a customer bill or savings claim.
 
 This local cap needs no account. To enforce a limit per customer across every
 process, connect Agent FinOps.
+
+A call whose cost is unknown (no usage in the response, a timeout after sending, a
+stream closed early) counts at the most it could have cost, so set `max_tokens` to
+keep that small.
 
 ---
 

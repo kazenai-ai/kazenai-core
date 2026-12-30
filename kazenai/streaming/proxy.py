@@ -221,7 +221,8 @@ class StreamManagerProxy:
             self._attempt = self._attempt_factory()
         try:
             scope = self._enter_scope() if self._enter_scope is not None else nullcontext()
-            with scope:
+            with scope as dispatch:
+                self._attempt.dispatch_record = dispatch
                 entered = self._manager.__enter__()
         except Exception as exc:
             self._attempt.finalize(StreamOutcome.PROVIDER_ERROR, error=exc)
@@ -460,10 +461,12 @@ class AsyncStreamManagerProxy:
         try:
             scope = self._enter_scope() if self._enter_scope is not None else nullcontext()
             if hasattr(scope, "__aenter__"):
-                async with scope:
+                async with scope as dispatch:
+                    self._attempt.dispatch_record = dispatch
                     entered = await self._manager.__aenter__()
             else:
-                with scope:
+                with scope as dispatch:
+                    self._attempt.dispatch_record = dispatch
                     entered = await self._manager.__aenter__()
         except Exception as exc:
             await _finalize_attempt(

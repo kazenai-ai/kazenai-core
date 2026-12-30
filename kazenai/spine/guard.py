@@ -74,6 +74,13 @@ def reset_default_sink() -> None:
             pass
 
 
+_NO_FINOPS_URL = (
+    "FinOps URL not configured, so the call was not sent. Set KAZENAI_FINOPS_URL to use "
+    "Agent FinOps. To run on a local limit alone, pass max_budget_usd or budget to monitor() "
+    "and leave the KAZENAI_FINOPS_* settings unset."
+)
+
+
 def _finops_url() -> str:
     return (
         os.getenv("KAZENAI_FINOPS_URL", "").strip()
@@ -497,7 +504,7 @@ def reserve_budget(
     base = _finops_url()
     if not base:
         if enforcement_fail_closed():
-            raise BudgetUnavailable("FinOps URL not configured")
+            raise BudgetUnavailable(_NO_FINOPS_URL)
         return ReservationHandle(reserved_cost_usd=0.0) if _lifecycle_budget_enabled() else 0.0
 
     if _lifecycle_budget_enabled():
@@ -1574,7 +1581,7 @@ async def reserve_budget_async(
     base = _finops_url()
     if not base:
         if enforcement_fail_closed():
-            raise BudgetUnavailable("FinOps URL not configured")
+            raise BudgetUnavailable(_NO_FINOPS_URL)
         return ReservationHandle(reserved_cost_usd=0.0) if _lifecycle_budget_enabled() else 0.0
 
     if _lifecycle_budget_enabled():

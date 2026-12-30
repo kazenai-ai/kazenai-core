@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, Mapping, Optional
 
+from ..provider_errors import DispatchRecord, unreported_attempts
+
 
 class StreamOutcome(str, Enum):
     COMPLETE = "COMPLETE"
@@ -161,6 +163,8 @@ class StreamAttempt:
     _otel_span: Any = field(default=None, repr=False)
     _otel_token: Any = field(default=None, repr=False)
     pricing_call: Any = None
+    # The requests this stream sent, retries included; None when they can't be watched.
+    dispatch_record: Optional[DispatchRecord] = None
 
     def __post_init__(self) -> None:
         if self.pricing_call is None:
@@ -266,6 +270,28 @@ class StreamAttempt:
     def mark_upstream_close(self, *, ok: bool) -> None:
         self.upstream_close_attempted = True
         self.upstream_close_ok = bool(ok)
+
+    def _record_local(
+        self, settle_cost: float, confidence: str, error: Optional[BaseException]
+    ) -> None:
+        """Count the stream on the local limit; requests of unknown cost count at the hold."""
+        known = self.terminal_outcome != StreamOutcome.REJECTED and (
+            confidence == "pending_reconciliation" or confidence.startswith("exact")
+        )
+        # The error says what the request cost only if the stream never opened.
+        failed_to_open = self.first_byte_perf is None and self.terminal_outcome in (
+            StreamOutcome.REJECTED,
+            StreamOutcome.PROVIDER_ERROR,
+        )
+        self.enforcement.record_call(
+            cost_usd=settle_cost if known else None,
+            released_projection=self.held_projection,
+            unknown_attempts=unreported_attempts(
+                self.dispatch_record,
+                cost_known=known,
+                error=error if failed_to_open else None,
+            ),
+        )
 
     def finalize(
         self,
@@ -389,14 +415,9 @@ class StreamAttempt:
             self.cost_confidence = confidence
 
             # Exact provider usage is valid for the local counter even when the
-            # shared settlement delivery remains pending. Unknown usage never
-            # becomes an exact local zero.
-            recorded = settle_cost if confidence == "pending_reconciliation" or confidence.startswith("exact") else 0.0
+            # shared settlement delivery remains pending.
             try:
-                self.enforcement.record_call(
-                    cost_usd=recorded,
-                    released_projection=self.held_projection,
-                )
+                self._record_local(settle_cost, confidence, error)
             except Exception:
                 pass
 
@@ -522,12 +543,8 @@ class StreamAttempt:
             self.cost_confidence = conf
             # Match sync finalize: exact provider usage stays on the local counter
             # even when remote settlement acknowledgment is still pending.
-            recorded = settle_cost if conf == "pending_reconciliation" or conf.startswith("exact") else 0.0
             try:
-                self.enforcement.record_call(
-                    cost_usd=recorded,
-                    released_projection=self.held_projection,
-                )
+                self._record_local(settle_cost, conf, error)
             except Exception:
                 pass
             if self.emit_event_fn is not None:

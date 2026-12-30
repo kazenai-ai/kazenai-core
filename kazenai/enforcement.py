@@ -81,10 +81,11 @@ class BudgetExceeded(KazenBlock):
 
 
 class BudgetUnavailable(KazenBlock):
-    """Agent FinOps gave no usable answer before the call (fail-closed), so it didn't run.
+    """A limit could not be checked before the call (fail-closed), so it didn't run.
 
-    FinOps was unreachable, timed out, or answered with an error status. A refused
-    customer or feature ID is the subclass ``InvalidAttribution``.
+    Agent FinOps was unreachable, timed out, answered with an error status or is not
+    configured, or the local limit check itself failed. A refused customer or feature
+    ID is the subclass ``InvalidAttribution``.
     """
 
 
@@ -143,7 +144,9 @@ class Enforcement:
       - cumulative_cost (USD)
       - calls_per_minute (sliding window)
 
-    Fail-open: internal errors are caught and logged (except explicit blocks).
+    Fail-closed: with a limit set, an internal error in ``check_local`` is logged and
+    raises ``BudgetUnavailable``, so a call that couldn't be checked isn't sent.
+    A call whose cost stays unknown counts at the amount held for it (``record_call``).
     """
 
     def __init__(
@@ -161,6 +164,8 @@ class Enforcement:
         self._lock = threading.Lock()
         self._cumulative_cost_usd = 0.0
         self._pending_projected_usd = 0.0
+        # The part of the cumulative cost that is an estimate, not a reported cost.
+        self._unknown_cost_usd = 0.0
         self._call_timestamps: deque[float] = deque()
         if logger is not None:
             self._log = logger
@@ -177,6 +182,7 @@ class Enforcement:
                 return {
                     "cumulative_cost_usd": self._cumulative_cost_usd,
                     "pending_projected_usd": self._pending_projected_usd,
+                    "unknown_cost_usd": self._unknown_cost_usd,
                     "calls_in_window": len(self._call_timestamps),
                     "max_cost_usd": self._max_cost_usd,
                     "calls_per_minute": self._calls_per_minute,
@@ -188,7 +194,8 @@ class Enforcement:
 
     def check_local(self, *, projected_cost_usd: float = 0.0) -> float:
         """
-        Synchronous hot-path check. Raises on block.
+        Synchronous hot-path check. Raises on block, and raises ``BudgetUnavailable``
+        when a limit is set but the check itself fails.
 
         When capped, reserves ``projected_cost_usd`` against pending exposure so concurrent
         callers cannot all slip under the same remaining headroom. Returns the reserved
@@ -220,17 +227,27 @@ class Enforcement:
                         self._cumulative_cost_usd + self._pending_projected_usd + proj
                     )
                     if projected_total > self._max_cost_usd:
+                        estimated = (
+                            f" (includes {self._unknown_cost_usd:.6f} held for calls whose cost is unknown)"
+                            if self._unknown_cost_usd > 0
+                            else ""
+                        )
                         raise BudgetExceeded(
-                            f"cumulative_cost exceeded: total={projected_total:.6f} limit={self._max_cost_usd:.6f}"
+                            f"cumulative_cost exceeded: total={projected_total:.6f} "
+                            f"limit={self._max_cost_usd:.6f}{estimated}"
                         )
                     if proj > 0:
                         self._pending_projected_usd += proj
                 return proj
         except (BudgetExceeded, RateLimitExceeded):
             raise
-        except Exception:
+        except Exception as exc:
             self._log.exception("kazenai.enforcement.check_local_failed")
-            return 0.0
+            if self._max_cost_usd is None and self._calls_per_minute is None:
+                return 0.0
+            raise BudgetUnavailable(
+                f"the local limit check failed ({type(exc).__name__}), so the call was not sent"
+            ) from exc
 
     def remaining_budget_usd(self) -> Optional[float]:
         """Headroom (USD) left under the cost cap, or None when uncapped.
@@ -269,6 +286,7 @@ class Enforcement:
         cost_usd: Optional[float],
         enforce: bool = False,
         released_projection: float = 0.0,
+        unknown_attempts: Optional[int] = None,
     ) -> None:
         """Record a call's cost. With ``enforce=True``, raise once cumulative crosses the cap.
 
@@ -281,9 +299,19 @@ class Enforcement:
         ``released_projection`` releases a prior ``check_local`` hold so pending exposure
         does not double-count with the recorded actual.
 
-        A cost that isn't a finite, non-negative number is charged at the call's hold
-        (``released_projection``) instead: adding NaN would switch the limit off, and
-        a negative cost would make room under it.
+        ``cost_usd=None`` means the cost is unknown: the provider reported no usage, or
+        the call failed or was cancelled after it was sent. The provider may still bill
+        it, so under a spending limit it is charged at the call's hold
+        (``released_projection``). Pass ``0.0`` only for a call known to cost nothing.
+
+        ``unknown_attempts`` is how many provider requests behind this call may be billed
+        without a reported cost, for example one that timed out before the provider SDK
+        retried it. Each is charged at the hold, on top of ``cost_usd``. By default it is
+        1 when ``cost_usd`` is None and 0 otherwise.
+
+        A cost that isn't a finite, non-negative number is charged at the hold too:
+        adding NaN would switch the limit off, and a negative cost would make room
+        under it.
         """
         try:
             now = time.monotonic()
@@ -296,6 +324,15 @@ class Enforcement:
                     self._pending_projected_usd = max(0.0, self._pending_projected_usd - hold)
                 invalid_cost = False
                 charged = 0.0
+                estimated = 0.0
+                if unknown_attempts is None:
+                    unknown_attempts = 1 if cost_usd is None else 0
+                # Without a spending limit there is nothing to protect, so the running
+                # total stays what providers reported.
+                if self._max_cost_usd is not None:
+                    estimated = hold * max(0, int(unknown_attempts))
+                    self._cumulative_cost_usd += estimated
+                    self._unknown_cost_usd += estimated
                 if cost_usd is not None:
                     charged = _as_float(cost_usd)
                     if not math.isfinite(charged) or charged < 0:
@@ -317,10 +354,15 @@ class Enforcement:
                 f"kazenai.enforcement.invalid_cost_charged_at_hold "
                 f"cost_usd={_short_repr(cost_usd)} charged_usd={charged:.6f}"
             )
+        if estimated > 0:
+            self._log.warning(
+                f"kazenai.enforcement.unknown_cost_charged_at_hold "
+                f"attempts={unknown_attempts} charged_usd={estimated:.6f}"
+            )
         if over_budget:
             raise StreamCutoffError(
                 f"stream cutoff: budget exceeded mid-run total={cumulative:.6f} limit={limit:.6f}",
-                blocked_usd=charged,
+                blocked_usd=charged + estimated,
             )
 
     async def apply_server_decision(self, decision: Mapping[str, Any]) -> None:
